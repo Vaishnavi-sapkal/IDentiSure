@@ -7,7 +7,7 @@ ImageNet-pretrained layers; no checkpoint is written during the smoke test.
 
 import argparse
 import time
-
+import os
 import torch
 from torch import nn, optim
 from torchvision.models import ResNet50_Weights, resnet50
@@ -83,11 +83,17 @@ def main() -> None:
     print(f"Device: {device}")
     print(f"Trainable parameters: {trainable:,} / {total:,}")
     print(f"Optimizer: Adam (lr={LEARNING_RATE}) | Loss: BCEWithLogitsLoss")
-
+    best_val_accuracy = 0.0
+    checkpoint_dir = "/content/drive/MyDrive/IDentiSure/dataset/checkpoints"
+    os.makedirs(checkpoint_dir, exist_ok=True)
     for epoch in range(1, args.epochs + 1):
         started = time.perf_counter()
         train_loss, train_accuracy = run_epoch(model, loaders["train"], criterion, device, optimizer)
         validation_loss, validation_accuracy = run_epoch(model, loaders["val"], criterion, device)
+        if validation_accuracy > best_val_accuracy:
+          best_val_accuracy = validation_accuracy
+          torch.save(model.state_dict(), f"{checkpoint_dir}/resnet50_baseline_best.pt")
+          print(f"  -> New best val accuracy ({validation_accuracy:.4f}), checkpoint saved.")
         elapsed = time.perf_counter() - started
         print(
             f"Epoch {epoch}/{args.epochs} | train loss: {train_loss:.4f} | "
