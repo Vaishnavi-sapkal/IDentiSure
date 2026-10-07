@@ -1,5 +1,8 @@
 """FastAPI endpoints for manifest-backed SIDTD OCR extraction."""
-
+import torch
+from torch import nn
+from torchvision.models import resnet50
+from torchvision import transforms
 import json
 from functools import lru_cache
 from io import BytesIO
@@ -12,6 +15,14 @@ from PIL import Image, UnidentifiedImageError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+TAMPER_CHECKPOINT_PATH = (
+    PROJECT_ROOT / "backend" / "checkpoints" / "resnet50_baseline_best.pt"
+)
+
+TAMPER_IMAGE_SIZE = (224, 224)
+
+TAMPER_MEAN = (0.485, 0.456, 0.406)
+TAMPER_STD = (0.229, 0.224, 0.225)
 MANIFEST_PATH = PROJECT_ROOT / "docs" / "manifest.jsonl"
 REQUIRED_BBOX_KEYS = ("x", "y", "width", "height")
 
@@ -72,6 +83,42 @@ def load_manifest_by_image() -> dict[str, dict]:
 def get_ocr_reader() -> easyocr.Reader:
     """Create one EasyOCR Reader and reuse it for all extraction requests."""
     return easyocr.Reader(["en"])
+
+
+def build_tamper_model() -> nn.Module:
+    """Create the ResNet-50 architecture used during training."""
+    model = resnet50(weights=None)
+    model.fc = nn.Linear(model.fc.in_features, 1)
+    return model
+
+
+@lru_cache(maxsize=1)
+def get_tamper_model() -> nn.Module:
+    """Load the trained ResNet-50 checkpoint once and reuse it."""
+    model = build_tamper_model()
+
+    state_dict = torch.load(
+        TAMPER_CHECKPOINT_PATH,
+        map_location="cpu",
+    )
+
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    return model
+
+
+@lru_cache(maxsize=1)
+def get_tamper_transform() -> transforms.Compose:
+    """Return the exact preprocessing used during ResNet-50 training."""
+    return transforms.Compose([
+        transforms.Resize(TAMPER_IMAGE_SIZE),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=TAMPER_MEAN,
+            std=TAMPER_STD,
+        ),
+    ])
 
 
 def get_bbox(annotation: dict) -> dict:
@@ -218,4 +265,51 @@ async def extract_manifest_fields(file: UploadFile = File(...)):
         "image": image_name,
         "field_count": len(extracted_fields),
         "fields": extracted_fields,
+    }
+
+@app.post("/detect-tamper")
+async def detect_tamper(file: UploadFile = File(...)):
+    """Run the whole-document tamper classifier on an uploaded image."""
+
+    try:
+        upload_bytes = await file.read()
+    finally:
+        await file.close()
+
+    try:
+        uploaded_image = Image.open(BytesIO(upload_bytes))
+        uploaded_image.load()
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file is not a readable image: {error}",
+        ) from error
+
+    if uploaded_image.mode != "RGB":
+        uploaded_image = uploaded_image.convert("RGB")
+
+    try:
+        model = get_tamper_model()
+        transform = get_tamper_transform()
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Tamper detection model could not be initialized: {error}",
+        ) from error
+
+    try:
+        tensor = transform(uploaded_image).unsqueeze(0)
+
+        with torch.inference_mode():
+            logit = model(tensor)
+            probability = torch.sigmoid(logit).item()
+
+    finally:
+        uploaded_image.close()
+
+    return {
+        "image": file.filename,
+        "is_fake": probability >= 0.5,
+        "fake_probability": probability,
+        "confidence": max(probability, 1 - probability),
     }
