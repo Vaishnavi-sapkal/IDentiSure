@@ -2,11 +2,15 @@
 
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 from passporteye import read_mrz
+from starlette.concurrency import run_in_threadpool
 
 from app.mrz.normalizer import normalize_conservative
+from app.mrz.selection import select_lines
 from app.mrz.validator import MRZ_ALLOWED, structural_failures, validate_checks
+from app.mrz.variants import MRZ_VARIANT_ORDER, build_mrz_variant_pngs
 
 
 # A TD3 line is 44 characters. Small OCR length deviations are still
@@ -208,4 +212,82 @@ def extract_mrz_from_bytes(image_bytes: bytes, filename: str | None = None) -> d
         "raw_mrz": raw_text,
         "passporteye_details": details,
         **classification,
+    }
+
+
+def qualifies_data_line(line: str | None, checks: dict) -> bool:
+    """Match the experiment's line-1 qualification rule."""
+    return (
+        len(line or "") == 44
+        and len(checks) == 5
+        and all(item.get("evaluated") and item.get("valid") for item in checks.values())
+    )
+
+
+async def extract_mrz_cascade_from_bytes(image_bytes: bytes) -> dict:
+    """Extract MRZ candidates across preprocessing variants without blocking ASGI.
+
+    PassportEye itself remains in the established temporary-file extractor;
+    each invocation is moved to Starlette's worker threadpool.
+    """
+    variant_pngs = build_mrz_variant_pngs(image_bytes)
+    candidates = {}
+    for name in MRZ_VARIANT_ORDER:
+        started = perf_counter()
+        extraction = await run_in_threadpool(
+            extract_mrz_from_bytes, variant_pngs[name], f"{name}.png"
+        )
+        line0 = extraction["line0"] or ""
+        line1 = extraction["line1"] or ""
+        candidates[name] = {
+            **extraction,
+            "line0": line0,
+            "line1": line1,
+            "line0_length": len(line0) if extraction["line0"] is not None else None,
+            "line1_length": len(line1) if extraction["line1"] is not None else None,
+            "line0_qualifies": len(line0) == 44,
+            "line1_qualifies": qualifies_data_line(line1, extraction["checks"]),
+            "seconds": perf_counter() - started,
+        }
+    return {"candidates": candidates, "selection": select_lines(candidates, MRZ_VARIANT_ORDER)}
+
+
+def classify_cascade_selection(candidates: dict, selection: dict) -> dict:
+    """Classify selected lines, falling back to V0 unchanged when needed."""
+    v0 = candidates["V0"]
+    chosen = {}
+    for line_name in ("line0", "line1"):
+        item = selection[line_name]
+        if item["qualified"]:
+            chosen[line_name] = item
+        else:
+            chosen[line_name] = {
+                "text": v0["line0" if line_name == "line0" else "line1"] or "",
+                "source_variant": "V0",
+                "qualified": False,
+            }
+
+    uses_non_v0_line = any(
+        item["qualified"] and item["source_variant"] != "V0"
+        for item in selection.values()
+    )
+    if not uses_non_v0_line:
+        raw_mrz = v0["raw_mrz"]
+    else:
+        raw_mrz = f"{chosen['line0']['text']}\n{chosen['line1']['text']}"
+    classification = classify_passporteye_raw_text(raw_mrz)
+    line1_failures = [
+        failure
+        for failure in classification["structural_failures"]
+        if failure.startswith(LINE1_STRUCTURAL_FAILURE_PREFIXES)
+    ]
+    return {
+        "raw_mrz": raw_mrz,
+        "classification": classification,
+        "source_variant_line0": chosen["line0"]["source_variant"],
+        "source_variant_line1": chosen["line1"]["source_variant"],
+        "line0_qualified": chosen["line0"]["qualified"],
+        "line1_qualified": chosen["line1"]["qualified"],
+        "data_line_verified": chosen["line1"]["qualified"] and not line1_failures,
+        "name_line_length_ok": chosen["line0"]["qualified"],
     }
