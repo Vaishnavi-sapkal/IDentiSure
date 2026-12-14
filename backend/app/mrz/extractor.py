@@ -232,6 +232,7 @@ async def extract_mrz_cascade_from_bytes(image_bytes: bytes) -> dict:
     """
     variant_pngs = build_mrz_variant_pngs(image_bytes)
     candidates = {}
+    selection = None
     for name in MRZ_VARIANT_ORDER:
         started = perf_counter()
         extraction = await run_in_threadpool(
@@ -249,7 +250,10 @@ async def extract_mrz_cascade_from_bytes(image_bytes: bytes) -> dict:
             "line1_qualifies": qualifies_data_line(line1, extraction["checks"]),
             "seconds": perf_counter() - started,
         }
-    return {"candidates": candidates, "selection": select_lines(candidates, MRZ_VARIANT_ORDER)}
+        selection = select_lines(candidates, MRZ_VARIANT_ORDER)
+        if selection["line0"]["qualified"] and selection["line1"]["qualified"]:
+            break
+    return {"candidates": candidates, "selection": selection}
 
 
 def classify_cascade_selection(candidates: dict, selection: dict) -> dict:

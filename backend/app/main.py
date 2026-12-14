@@ -7,11 +7,18 @@ import json
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from time import perf_counter
 
 import easyocr
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
+
+from app.mrz.extractor import (
+    classify_cascade_selection,
+    extract_mrz_cascade_from_bytes,
+)
+from app.mrz.variants import MRZ_VARIANT_ORDER
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -312,4 +319,99 @@ async def detect_tamper(file: UploadFile = File(...)):
         "is_fake": probability >= 0.5,
         "fake_probability": probability,
         "confidence": max(probability, 1 - probability),
+    }
+
+
+@app.post("/validate-mrz")
+async def validate_mrz(file: UploadFile = File(...), debug: bool = False):
+    """Extract and validate a strict ICAO TD3 MRZ from an uploaded image."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
+
+    try:
+        upload_bytes = await file.read()
+    finally:
+        await file.close()
+
+    try:
+        uploaded_image = Image.open(BytesIO(upload_bytes))
+        uploaded_image.load()
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file is not a readable image: {error}",
+        ) from error
+    finally:
+        if "uploaded_image" in locals():
+            uploaded_image.close()
+
+    started = perf_counter()
+    try:
+        cascade = await extract_mrz_cascade_from_bytes(upload_bytes)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    candidates = cascade["candidates"]
+    selected = classify_cascade_selection(candidates, cascade["selection"])
+    classification = selected["classification"]
+    variants_tried = []
+    for name in MRZ_VARIANT_ORDER:
+        if name not in candidates:
+            break
+        candidate = candidates[name]
+        tried = {
+            "name": name,
+            "detected": candidate["detected"],
+            "line0_length": candidate["line0_length"],
+            "line1_length": candidate["line1_length"],
+            "qualifies": {
+                "line0": candidate["line0_qualifies"],
+                "line1": candidate["line1_qualifies"],
+            },
+            "seconds": candidate["seconds"],
+        }
+        if debug:
+            tried["raw_mrz"] = candidate["raw_mrz"]
+        variants_tried.append(tried)
+
+    response = {
+        "image": file.filename,
+        "raw_mrz": selected["raw_mrz"],
+        "normalized_mrz": classification["normalized_mrz"],
+        "line0": classification["line0"],
+        "line1": classification["line1"],
+        "line0_length": classification["line0_length"],
+        "line1_length": classification["line1_length"],
+        "structural_failures": classification["structural_failures"],
+        "checks": classification["checks"],
+        "data_line_verified": selected["data_line_verified"],
+        "name_line_length_ok": selected["name_line_length_ok"],
+        "checks_coverage": classification["checks_coverage"],
+        "source_variant_line0": selected["source_variant_line0"],
+        "source_variant_line1": selected["source_variant_line1"],
+        "line0_qualified": selected["line0_qualified"],
+        "line1_qualified": selected["line1_qualified"],
+        "variants_tried": variants_tried,
+        "checks_coverage_note": classification["checks_coverage"],
+        "processing_seconds": perf_counter() - started,
+        "reasons": classification["reasons"],
+        "error": None,
+    }
+
+    for candidate in candidates.values():
+        if candidate["error"] not in (None, "PassportEye returned no raw MRZ text."):
+            raise HTTPException(
+                status_code=503,
+                detail=f"MRZ extraction engine failed: {candidate['error']}",
+            )
+
+    if not any(candidate["detected"] for candidate in candidates.values()):
+        return {
+            **response,
+            "status": "mrz_not_found",
+        }
+
+    return {
+        **response,
+        "status": classification["status"],
     }
